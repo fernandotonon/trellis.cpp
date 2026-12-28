@@ -94,7 +94,8 @@ static const float TEX_STD[32]={2.665652f,2.743913f,2.765121f,2.595319f,3.037293
 // Shared background-removal helper for single-image pipelines (Direct3D-V3 and --texture-mesh),
 // mirroring the GPU -> CPU -> threshold fallback of the main multi-view loop.
 static std::vector<unsigned char> make_cutout(const std::string& img, const std::string& M,
-                                              int gpu, int birefnet_mode, bool bg_on_cpu, int& cut_sz) {
+                                              int gpu, int birefnet_mode, bool bg_on_cpu, int& cut_sz,
+                                              float crop_margin = 0.0f) {
     bool birefnet = birefnet_mode == 1;
     if (birefnet_mode < 0) {
         if (trellis::image_has_alpha(img)) {
@@ -105,7 +106,7 @@ static std::vector<unsigned char> make_cutout(const std::string& img, const std:
             else printf("      (birefnet.gguf not found -- falling back to threshold matte)\n");
         }
     }
-    if (!birefnet) return trellis::threshold_cutout(img, cut_sz);
+    if (!birefnet) return trellis::threshold_cutout(img, cut_sz, crop_margin);
 
     trellis::Model bm;
     bool bm_cpu = false;
@@ -122,18 +123,18 @@ static std::vector<unsigned char> make_cutout(const std::string& img, const std:
     std::vector<unsigned char> cutout;
     try {
         load_bm(bg_on_cpu);
-        cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz);
+        cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz, crop_margin);
     } catch (const trellis::BirefnetAllocError& e) {
         printf("      %s\n", e.what());
         if (!bm_cpu) {
             printf("      -> retrying BiRefNet on the CPU backend (same matte, slower)\n"); fflush(stdout);
-            try { load_bm(true); cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz); }
+            try { load_bm(true); cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz, crop_margin); }
             catch (const std::exception& e2) { printf("      %s\n", e2.what()); }
         }
         if (cutout.empty()) {
             if (birefnet_mode == 1) throw;
             printf("      -> falling back to the threshold matte; bright highlights may punch holes\n"); fflush(stdout);
-            cutout = trellis::threshold_cutout(img, cut_sz);
+            cutout = trellis::threshold_cutout(img, cut_sz, crop_margin);
         }
     }
     return cutout;
@@ -650,14 +651,14 @@ static int run_direct3d_pipeline(const trellis::TrellisParams& cfg,
 
     printf("[d3d 1/4] preprocess reference image(s)\n");
     int rgb_sz = 0;
-    auto rgb_cutout = make_cutout(cfg.image, M, gpu, cfg.birefnet, bg_on_cpu, rgb_sz);
+    auto rgb_cutout = make_cutout(cfg.image, M, gpu, cfg.birefnet, bg_on_cpu, rgb_sz, cfg.crop_margin);
     if (rgb_cutout.empty()) return 1;
 
     int geom_sz = rgb_sz;
     std::vector<unsigned char> geom_cutout;
     if (!cfg.geom_image.empty()) {
         printf("      using --geom-image %s for Direct3D-V3 geometry\n", cfg.geom_image.c_str());
-        geom_cutout = make_cutout(cfg.geom_image, M, gpu, cfg.birefnet, bg_on_cpu, geom_sz);
+        geom_cutout = make_cutout(cfg.geom_image, M, gpu, cfg.birefnet, bg_on_cpu, geom_sz, cfg.crop_margin);
         if (geom_cutout.empty()) return 1;
     } else {
         geom_cutout = rgb_cutout;
@@ -1078,7 +1079,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         }
         int cut_sz = 0;
         const bool bg_on_cpu = backend_is_htp(requested_backend);
-        auto cutout = make_cutout(views[0].image, M, gpu, cfg.birefnet, bg_on_cpu, cut_sz);
+        auto cutout = make_cutout(views[0].image, M, gpu, cfg.birefnet, bg_on_cpu, cut_sz, cfg.crop_margin);
         if (cutout.empty()) return 1;
         const int geom_res = cfg.cascade ? cfg.hr_res : (cfg.tex_res > 0 ? cfg.tex_res : 512);
         return texture_arbitrary_mesh(std::move(mesh), geom_res, cfg, cutout, cut_sz,
@@ -1225,24 +1226,24 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             // backend (same output, slower), and in auto mode the threshold matte as a last resort.
             try {
                 if (!bm_loaded) load_bm(bg_on_cpu);
-                cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz);
+                cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz, cfg.crop_margin);
             } catch (const trellis::BirefnetAllocError& e) {
                 printf("      %s\n", e.what());
                 if (!bm_cpu) {
                     printf("      -> retrying BiRefNet on the CPU backend (same matte, slower)\n"); fflush(stdout);
-                    try { load_bm(true); cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz); }
+                    try { load_bm(true); cutout = trellis::birefnet_cutout(img, bm, gpu < 0 ? 0 : gpu, cut_sz, cfg.crop_margin); }
                     catch (const std::exception& e2) { printf("      %s\n", e2.what()); }
                 }
                 if (cutout.empty()) {
                     if (cfg.birefnet == 1) throw;   // explicit --bg-removal birefnet: report, don't substitute
                     printf("      -> falling back to the threshold matte; bright highlights may punch holes\n"); fflush(stdout);
-                    cutout = trellis::threshold_cutout(img, cut_sz);
+                    cutout = trellis::threshold_cutout(img, cut_sz, cfg.crop_margin);
                 }
             }
             if (cutout.empty()) return 1;
         } else {
             printf("[1/6] preprocess %s%s (%s)\n", tag.c_str(), img.c_str(), cascade ? "1024 cascade" : "512");
-            cutout = trellis::threshold_cutout(img, cut_sz);
+            cutout = trellis::threshold_cutout(img, cut_sz, cfg.crop_margin);
             if (cutout.empty()) return 1;
         }
     }
